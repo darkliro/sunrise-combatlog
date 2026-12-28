@@ -1,0 +1,12 @@
+plugin_type = "CombatLogPlugin"
+
+[[cases]]
+name = "status_usage_and_reload"
+actions = [
+  "console_cmd combatlog status",
+  "assert_msg Tagged: none",
+  "console_cmd combatlog",
+  "assert_msg /combatlog <subcommand:choice>",
+  "console_cmd combatlog reload",
+  "assert_msg Reloaded combatlog.toml",
+]

@@ -1,0 +1,37 @@
+name = "Sunrise CombatLog"
+summary = "PvP combat tagging with anti-log penalties and command, pearl and elytra restrictions."
+description = """
+PvP combat tagging for Sunrise SMP servers with anti-combat-log enforcement.
+
+## Features
+
+- Tags both attacker and victim on PvP damage, knockback, critical and sweep events for a configurable duration (default 15s)
+- Live per-player bossbar and actionbar countdown through the host display surface
+- Configurable blocked commands (e.g. `/spawn`, `/home`, `/tp`) while tagged
+- Ender pearl and elytra restrictions during combat
+- Disconnect penalty (kill and/or drop inventory), `AuditSink` record and opponent notification
+- Kill credit tracking when a tagged player dies in combat
+- Admin commands `/combatlog status`, `/combatlog untag <player:word>` and `/combatlog reload`
+- Admin-console `PanelDescriptor` showing tagged players, recent combat-log offenses and active restrictions
+- Configuration persisted through `ConfigStore` (`combatlog.toml`)
+
+## Commands
+
+- `/combatlog status` — show tagged players and combat-log statistics (requires `sunrise.combatlog.admin`)
+- `/combatlog untag <player:word>` — clear a player's combat tag (requires `sunrise.combatlog.admin`)
+- `/combatlog reload` — reload `combatlog.toml` (requires `sunrise.combatlog.admin`)
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-combatlog"
+issues = "https://github.com/darkliro/sunrise-combatlog/issues"
+icon = "icon.png"
+categories = ["pvp", "management"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise CombatLog overview"
