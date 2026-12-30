@@ -59,6 +59,8 @@ pub struct CombatLogConfig {
     pub block_ender_pearls: bool,
     pub block_elytra: bool,
     pub penalty: CombatLogPenalty,
+    #[serde(default)]
+    pub disabled_worlds: Vec<String>,
 }
 
 impl Default for CombatLogConfig {
@@ -77,6 +79,7 @@ impl Default for CombatLogConfig {
             block_ender_pearls: true,
             block_elytra: true,
             penalty: CombatLogPenalty::KillAndDrop,
+            disabled_worlds: Vec::new(),
         }
     }
 }
@@ -105,7 +108,23 @@ impl CombatLogConfig {
         commands.sort();
         commands.dedup();
         self.blocked_commands = commands;
+        let mut worlds: Vec<String> = self
+            .disabled_worlds
+            .into_iter()
+            .map(|world| world.trim().to_ascii_lowercase())
+            .filter(|world| !world.is_empty())
+            .collect();
+        worlds.sort();
+        worlds.dedup();
+        self.disabled_worlds = worlds;
         self
+    }
+
+    #[must_use]
+    pub fn world_disabled(&self, world: &str) -> bool {
+        self.disabled_worlds
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(world.trim()))
     }
 }
 
@@ -198,6 +217,7 @@ mod tests {
             block_ender_pearls: false,
             block_elytra: true,
             penalty: CombatLogPenalty::Kill,
+            ..CombatLogConfig::default()
         };
         save_config(&store, &config)?;
         assert!(store.exists(CONFIG_PATH));

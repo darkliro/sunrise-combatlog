@@ -744,6 +744,7 @@ fn untag_status_reload_permissions_and_panel() -> SdkResult<()> {
         block_ender_pearls: false,
         block_elytra: false,
         penalty: CombatLogPenalty::Kill,
+        ..CombatLogConfig::default()
     };
     let store = ScopedConfigStore::new(fixture.host.config(), PLUGIN_NAME);
     save_config(&store, &custom)?;

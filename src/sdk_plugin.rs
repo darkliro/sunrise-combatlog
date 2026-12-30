@@ -1,9 +1,11 @@
 //! Sunrise SDK binding: combat events, display bars, audit records, commands and admin panel.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
@@ -28,11 +30,16 @@ use sunrise_plugin_sdk::prelude::{MessageSink, PluginContext, ServerContext};
 use crate::CombatLogPlugin;
 use crate::config::{CombatLogConfig, CombatLogPenalty, load_config, save_config};
 use crate::engine::{COMBATLOG_PREFIX, blocked_command, penalty_label, remaining_seconds};
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-combatlog";
 pub const COMMAND_COMBATLOG: &str = "combatlog";
 pub const ADMIN_PERMISSION: &str = "sunrise.combatlog.admin";
+pub const BYPASS_PERMISSION: &str = "sunrise.combatlog.bypass";
 const MAX_RECENT_ENTRIES: usize = 20;
+const HISTORY_FILE: &str = "combatlog-history.json";
+const HISTORY_VERSION: u32 = 1;
+const HISTORY_LIMIT: usize = 200;
 const TICKS_PER_SECOND: u64 = 20;
 
 #[must_use]
@@ -83,6 +90,60 @@ pub struct KillCredit {
     pub victim_name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StoredOffense {
+    player: u128,
+    player_name: String,
+    opponent: u128,
+    opponent_name: String,
+    occurred_at_ms: u64,
+    penalty: CombatLogPenalty,
+}
+
+impl From<&CombatLogOffense> for StoredOffense {
+    fn from(offense: &CombatLogOffense) -> Self {
+        Self {
+            player: offense.player.as_u128(),
+            player_name: offense.player_name.clone(),
+            opponent: offense.opponent.as_u128(),
+            opponent_name: offense.opponent_name.clone(),
+            occurred_at_ms: offense.occurred_at_ms,
+            penalty: offense.penalty,
+        }
+    }
+}
+
+impl From<&StoredOffense> for CombatLogOffense {
+    fn from(stored: &StoredOffense) -> Self {
+        Self {
+            player: PlayerId::new(stored.player),
+            player_name: stored.player_name.clone(),
+            opponent: PlayerId::new(stored.opponent),
+            opponent_name: stored.opponent_name.clone(),
+            occurred_at_ms: stored.occurred_at_ms,
+            penalty: stored.penalty,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredHistory {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    recent_offenses: Vec<StoredOffense>,
+    #[serde(default)]
+    recent_actions: Vec<String>,
+    #[serde(default)]
+    offenses_total: u64,
+    #[serde(default)]
+    kills_total: u64,
+    #[serde(default)]
+    tags_total: u64,
+    #[serde(default)]
+    blocked_actions_total: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CombatLogStatus {
     pub config: CombatLogConfig,
@@ -113,6 +174,8 @@ pub struct CombatLogService {
     inner: Mutex<ServiceState>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     display_owner: Mutex<Option<DisplayOwner>>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl CombatLogService {
@@ -138,6 +201,8 @@ impl CombatLogService {
             }),
             clock,
             display_owner: Mutex::new(None),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -202,6 +267,107 @@ impl CombatLogService {
     pub fn persist(&self, store: &dyn ConfigStore) -> SdkResult<()> {
         let config = self.config();
         save_config(store, &config)
+    }
+
+    /// Sets the confined plugin data directory used to persist combat-log history.
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn history_snapshot(&self) -> Option<(PathBuf, StoredHistory)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock_state();
+        let history = StoredHistory {
+            version: HISTORY_VERSION,
+            recent_offenses: state
+                .recent_offenses
+                .iter()
+                .map(StoredOffense::from)
+                .collect(),
+            recent_actions: state.recent_actions.iter().cloned().collect(),
+            offenses_total: state.offenses_total,
+            kills_total: state.kills_total,
+            tags_total: state.tags_total,
+            blocked_actions_total: state.blocked_actions_total,
+        };
+        Some((dir, history))
+    }
+
+    /// Restores persisted history and rule counters after a crash or restart.
+    pub fn load_history(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(HISTORY_FILE))
+            .map_err(|err| format!("resolve {HISTORY_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredHistory =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {HISTORY_FILE}: {err}"))?;
+        if stored.version != HISTORY_VERSION {
+            return Err(format!(
+                "unsupported {HISTORY_FILE} version {} (expected {HISTORY_VERSION})",
+                stored.version
+            ));
+        }
+        let mut state = self.lock_state();
+        state.recent_offenses = stored
+            .recent_offenses
+            .iter()
+            .rev()
+            .take(HISTORY_LIMIT)
+            .rev()
+            .map(CombatLogOffense::from)
+            .collect();
+        state.recent_actions = stored
+            .recent_actions
+            .into_iter()
+            .rev()
+            .take(MAX_RECENT_ENTRIES)
+            .rev()
+            .collect();
+        state.offenses_total = stored.offenses_total;
+        state.kills_total = stored.kills_total;
+        state.tags_total = stored.tags_total;
+        state.blocked_actions_total = stored.blocked_actions_total;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Writes history atomically; callers never hold the state mutex across this I/O.
+    pub fn persist_history(&self) -> Result<(), String> {
+        let Some((dir, history)) = self.history_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        write_history(&dir, &history)
+    }
+
+    /// Persists history off-thread so event and tick handlers never perform blocking I/O.
+    pub fn persist_history_async(&self) {
+        let Some((dir, history)) = self.history_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = write_history(&dir, &history);
+        });
     }
 
     fn prune_expired(state: &mut ServiceState, now: u64) -> Vec<CombatTag> {
@@ -397,6 +563,8 @@ impl CombatLogService {
             .with_target(tag.player.to_string())
             .with_detail(format!("player={}", tag.player_name))
             .with_success(true);
+        drop(state);
+        self.persist_history_async();
         Some((tag.player_name, record))
     }
 
@@ -437,6 +605,8 @@ impl CombatLogService {
                 penalty_label(penalty)
             ))
             .with_success(true);
+        drop(state);
+        self.persist_history_async();
         Some((offense, record))
     }
 
@@ -464,6 +634,8 @@ impl CombatLogService {
             .with_target(tag.player.to_string())
             .with_detail(format!("victim={}", tag.player_name))
             .with_success(true);
+        drop(state);
+        self.persist_history_async();
         Some((credit, record))
     }
 
@@ -517,6 +689,14 @@ impl CombatLogService {
                 "tag_duration_seconds".to_owned(),
                 config.tag_duration_seconds.to_string(),
             ],
+            vec![
+                "disabled_worlds".to_owned(),
+                if config.disabled_worlds.is_empty() {
+                    "-".to_owned()
+                } else {
+                    config.disabled_worlds.join(",")
+                },
+            ],
         ];
 
         PanelDescriptor::new(PLUGIN_NAME, Component::text("Sunrise CombatLog"))
@@ -557,6 +737,14 @@ impl CombatLogService {
             })
             .with_widget(PanelWidget::log(actions))
     }
+}
+
+fn write_history(dir: &Path, history: &StoredHistory) -> Result<(), String> {
+    let path = confined_write_path(dir, Path::new(HISTORY_FILE))
+        .map_err(|err| format!("resolve {HISTORY_FILE}: {err}"))?;
+    let json = serde_json::to_vec_pretty(history)
+        .map_err(|err| format!("serialize {HISTORY_FILE}: {err}"))?;
+    atomic_write(&path, &json).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 fn name_of(server: &dyn ServerContext, player: PlayerId) -> String {
@@ -671,6 +859,32 @@ fn clear_boss_bar(service: &CombatLogService, server: &mut dyn ServerContext, pl
     }
 }
 
+fn player_bypasses(server: &dyn ServerContext, player: PlayerId) -> bool {
+    server
+        .permissions()
+        .has_permission(player, BYPASS_PERMISSION)
+}
+
+fn player_world(server: &mut dyn ServerContext, player: PlayerId) -> Option<String> {
+    let mut world = None;
+    server.with_player(player, &mut |view| {
+        world = Some(view.location().world.as_str().to_owned());
+    });
+    world
+}
+
+fn world_disabled(
+    service: &CombatLogService,
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+) -> bool {
+    let config = service.config();
+    if config.disabled_worlds.is_empty() {
+        return false;
+    }
+    player_world(server, player).is_some_and(|world| config.world_disabled(&world))
+}
+
 fn tag_combatants(
     service: &CombatLogService,
     server: &mut dyn ServerContext,
@@ -678,6 +892,13 @@ fn tag_combatants(
     victim: PlayerId,
 ) {
     if attacker == victim {
+        return;
+    }
+    if player_bypasses(server, attacker)
+        || player_bypasses(server, victim)
+        || world_disabled(service, server, attacker)
+        || world_disabled(service, server, victim)
+    {
         return;
     }
     let attacker_name = name_of(server, attacker);
@@ -969,6 +1190,11 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
             if event.cancelled {
                 return;
             }
+            if player_bypasses(server, event.player)
+                || world_disabled(&command_service, server, event.player)
+            {
+                return;
+            }
             if let Some(notice) =
                 command_service.check_blocked_command(event.player, &event.message)
             {
@@ -986,7 +1212,10 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
             if event.cancelled || event.cause != TeleportCause::EnderPearl {
                 return;
             }
-            if !pearl_service.config().block_ender_pearls {
+            if !pearl_service.config().block_ender_pearls
+                || player_bypasses(server, event.player)
+                || world_disabled(&pearl_service, server, event.player)
+            {
                 return;
             }
             let Some(remaining) = pearl_service.remaining_ms(event.player) else {
@@ -1013,7 +1242,10 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
             if event.cancelled || !event.is_flying {
                 return;
             }
-            if !elytra_service.config().block_elytra {
+            if !elytra_service.config().block_elytra
+                || player_bypasses(server, event.player)
+                || world_disabled(&elytra_service, server, event.player)
+            {
                 return;
             }
             let Some(remaining) = elytra_service.remaining_ms(event.player) else {
@@ -1060,15 +1292,24 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
     );
 
     let quit_service = Arc::clone(&service);
-    ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |event, server| {
+    ctx.subscribe::<PlayerQuitEvent>(EventPriority::High, move |event, server| {
+        // EventPriority::High runs the quit penalty before later disconnect handlers remove the
+        // player, so inventory/health mutations still reach the live player view.
+        if player_bypasses(server, event.player)
+            || world_disabled(&quit_service, server, event.player)
+        {
+            let _ = quit_service.untag(event.player, "quit");
+            clear_boss_bar(&quit_service, server, event.player);
+            return;
+        }
         let Some((offense, record)) = quit_service.record_combat_log(event.player) else {
             return;
         };
         clear_boss_bar(&quit_service, server, event.player);
+        apply_penalty(server, event.player, offense.penalty);
         if let Some(audit) = server.audit_sink() {
             let _ = record_audit(Some(audit), &record);
         }
-        apply_penalty(server, event.player, offense.penalty);
         send_message(
             server,
             offense.opponent,
@@ -1118,6 +1359,13 @@ pub(crate) fn enable_plugin(
     ctx: &mut PluginContext<'_>,
 ) -> SdkResult<()> {
     initialize_config(plugin, ctx)?;
+    plugin.service().set_data_dir(ctx.data_dir());
+    if let Err(err) = plugin.service().load_history() {
+        ctx.logger().warn(
+            PLUGIN_NAME,
+            &format!("failed to load combat-log history: {err}"),
+        );
+    }
     plugin
         .service()
         .set_display_owner(Some(ctx.display_owner()));
@@ -1149,6 +1397,10 @@ pub(crate) fn disable_plugin(
     if let Err(err) = persist_result {
         ctx.logger()
             .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+    }
+    if let Err(err) = plugin.service().persist_history() {
+        ctx.logger()
+            .warn(PLUGIN_NAME, &format!("failed to persist history: {err}"));
     }
     plugin.service().set_display_owner(None);
     ctx.logger().info(PLUGIN_NAME, "disabled");
@@ -1322,11 +1574,74 @@ mod tests {
             block_ender_pearls: false,
             block_elytra: false,
             penalty: CombatLogPenalty::Kill,
+            ..CombatLogConfig::default()
         };
         save_config(&store, &config)?;
         let loaded = service.reload(&store)?;
         assert_eq!(loaded, config.normalized());
         assert_eq!(service.config().tag_duration_seconds, 30);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod persistence_tests {
+    use std::sync::Arc;
+
+    use sunrise_plugin_sdk::identity::PlayerId;
+
+    use super::*;
+    use crate::config::CombatLogConfig;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-combatlog-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn crash_restart_restores_combat_log_history() {
+        let dir = temp_dir("restart");
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 500_000_u64);
+        let first = CombatLogService::with_clock(CombatLogConfig::default(), clock.clone());
+        first.set_data_dir(dir.clone());
+        let alice = PlayerId::new(1);
+        let bob = PlayerId::new(2);
+        first.tag_pair(alice, "Alice", bob, "Bob");
+        assert!(first.record_combat_log(alice).is_some());
+        first.persist_history().expect("persist history");
+
+        let restarted = CombatLogService::with_clock(CombatLogConfig::default(), clock);
+        restarted.set_data_dir(dir.clone());
+        assert!(restarted.load_history().expect("load history"));
+        let status = restarted.status();
+        assert_eq!(status.offenses_total, 1);
+        assert_eq!(status.recent_offenses.len(), 1);
+        assert_eq!(status.recent_offenses[0].player_name, "Alice");
+        assert_eq!(status.recent_offenses[0].opponent_name, "Bob");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disabled_worlds_are_normalized_and_deduplicated() {
+        let config = CombatLogConfig {
+            disabled_worlds: vec![
+                " World_Nether ".to_owned(),
+                "world_nether".to_owned(),
+                "".to_owned(),
+            ],
+            ..CombatLogConfig::default()
+        }
+        .normalized();
+        assert_eq!(config.disabled_worlds, vec!["world_nether"]);
+        assert!(config.world_disabled("WORLD_NETHER"));
+        assert!(!config.world_disabled("overworld"));
     }
 }
