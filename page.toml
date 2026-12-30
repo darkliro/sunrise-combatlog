@@ -8,7 +8,9 @@ PvP combat tagging for Sunrise SMP servers with anti-combat-log enforcement.
 - Tags both attacker and victim on PvP damage, knockback, critical and sweep events for a configurable duration (default 15s)
 - Live per-player bossbar and actionbar countdown through the host display surface
 - Configurable blocked commands (e.g. `/spawn`, `/home`, `/tp`) while tagged
-- Ender pearl and elytra restrictions during combat
+- Ender pearl, elytra and chorus restrictions with cooldowns
+- Safezone and combat barrier blocking, command whitelist/blacklist and newbie protection
+- PlaceholderAPI placeholders (`%combatlog_tagged%`, `%combatlog_time%`)
 - Disconnect penalty (kill and/or drop inventory), `AuditSink` record and opponent notification
 - Kill credit tracking when a tagged player dies in combat
 - Admin commands `/combatlog status`, `/combatlog untag <player:word>` and `/combatlog reload`

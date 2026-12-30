@@ -1,6 +1,6 @@
 //! Combat-tag helpers: duration formatting and blocked-command matching.
 
-use crate::config::CombatLogPenalty;
+use crate::config::{CombatLogPenalty, CommandFilterMode};
 
 pub const COMBATLOG_PREFIX: &str = "[CombatLog]";
 
@@ -26,6 +26,33 @@ pub fn blocked_command(blocked: &[String], message: &str) -> Option<String> {
         .iter()
         .find(|entry| entry.eq_ignore_ascii_case(&token))
         .cloned()
+}
+
+/// Applies a blacklist or whitelist command filter to a raw command line.
+#[must_use]
+pub fn filtered_command(
+    mode: CommandFilterMode,
+    blocked: &[String],
+    allowed: &[String],
+    message: &str,
+) -> Option<String> {
+    let token = command_token(message)?;
+    match mode {
+        CommandFilterMode::Blacklist => blocked
+            .iter()
+            .find(|entry| entry.eq_ignore_ascii_case(&token))
+            .cloned(),
+        CommandFilterMode::Whitelist => {
+            if allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(&token))
+            {
+                None
+            } else {
+                Some(token)
+            }
+        }
+    }
 }
 
 /// Rounds remaining milliseconds up to whole seconds, minimum one.
@@ -62,6 +89,28 @@ mod tests {
             Some("spawn")
         );
         assert_eq!(blocked_command(&blocked, "/tp 1 2 3"), None);
+    }
+
+    #[test]
+    fn command_filter_supports_blacklist_and_whitelist() {
+        let blocked = vec!["spawn".to_owned()];
+        let allowed = vec!["msg".to_owned()];
+        assert_eq!(
+            filtered_command(CommandFilterMode::Blacklist, &blocked, &allowed, "/spawn").as_deref(),
+            Some("spawn")
+        );
+        assert_eq!(
+            filtered_command(CommandFilterMode::Blacklist, &blocked, &allowed, "/msg hi"),
+            None
+        );
+        assert_eq!(
+            filtered_command(CommandFilterMode::Whitelist, &blocked, &allowed, "/msg hi"),
+            None
+        );
+        assert_eq!(
+            filtered_command(CommandFilterMode::Whitelist, &blocked, &allowed, "/home").as_deref(),
+            Some("home")
+        );
     }
 
     #[test]

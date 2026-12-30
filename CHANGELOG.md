@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Added safezone and combat-barrier cuboid region blocking for tagged movement and teleports.
+- Added command whitelist mode alongside the existing blacklist.
+- Added chorus-fruit blocking and per-player ender pearl, elytra and chorus cooldowns.
+- Added persistent newbie protection with optional PvP damage cancellation.
+- Added `%combatlog_*%` PlaceholderAPI expansion (`tagged`, `time`, `remaining`, `opponent`,
+  `status`, `count`, `offenses`, `kills`, `blocked`).
+- Added configurable bossbar/actionbar countdown toggles and expanded panel restrictions.
+
 ## 0.1.0
 
 - Initial release of `sunrise-combatlog`.

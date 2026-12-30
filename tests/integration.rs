@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sunrise_combatlog::{
     ADMIN_PERMISSION, CombatLogConfig, CombatLogPenalty, CombatLogPlugin, CombatLogService,
-    PLUGIN_NAME, save_config,
+    CommandFilterMode, PLUGIN_NAME, ZoneConfig, ZoneKind, save_config,
 };
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::admin::{BanList, OperatorList, Whitelist};
@@ -27,8 +27,8 @@ use sunrise_plugin_sdk::event::{EventBus, dispatch_event, dispatch_event_observe
 use sunrise_plugin_sdk::events::combat::{CriticalHitEvent, KnockbackEvent, SweepAttackEvent};
 use sunrise_plugin_sdk::events::entity::EntityDamageByEntityEvent;
 use sunrise_plugin_sdk::events::player::{
-    PlayerCommandPreprocessEvent, PlayerDeathEvent, PlayerQuitEvent, PlayerTeleportEvent,
-    PlayerToggleFlightEvent, TeleportCause,
+    PlayerCommandPreprocessEvent, PlayerDeathEvent, PlayerJoinEvent, PlayerMoveEvent,
+    PlayerQuitEvent, PlayerTeleportEvent, PlayerToggleFlightEvent, TeleportCause,
 };
 use sunrise_plugin_sdk::feedback::FeedbackSink;
 use sunrise_plugin_sdk::folia::{
@@ -830,5 +830,241 @@ fn kill_credit_credits_opponent_and_clears_tag() -> SdkResult<()> {
             .iter()
             .any(|record| record.action == "kill_credit")
     );
+    Ok(())
+}
+
+#[test]
+fn command_whitelist_mode_blocks_unlisted_commands() -> SdkResult<()> {
+    let mut fixture = setup(
+        CombatLogConfig {
+            command_mode: CommandFilterMode::Whitelist,
+            allowed_commands: vec!["msg".to_owned()],
+            ..CombatLogConfig::default()
+        },
+        &[(1, "Alice"), (2, "Bob")],
+        &[],
+    )?;
+    trigger_pvp_damage(&mut fixture, 1, 2)?;
+    let mut home = PlayerCommandPreprocessEvent {
+        player: player_id(1),
+        message: "/home".to_owned(),
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut home)?;
+    assert!(home.cancelled);
+    assert!(has_message(&fixture.host, 1, "cannot use /home"));
+    let mut msg = PlayerCommandPreprocessEvent {
+        player: player_id(1),
+        message: "/msg Bob hi".to_owned(),
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut msg)?;
+    assert!(!msg.cancelled);
+    Ok(())
+}
+
+#[test]
+fn chorus_and_action_cooldowns_apply() -> SdkResult<()> {
+    let mut fixture = setup(CombatLogConfig::default(), &[(1, "Alice"), (2, "Bob")], &[])?;
+    trigger_pvp_damage(&mut fixture, 1, 2)?;
+    let location = Location::at(world_id(), 1.0, 64.0, 0.0);
+    let dest = Location::at(world_id(), 2.0, 64.0, 0.0);
+    let mut chorus = PlayerTeleportEvent {
+        player: player_id(1),
+        from: location.clone(),
+        to: dest.clone(),
+        cause: TeleportCause::ChorusFruit,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut chorus)?;
+    assert!(chorus.cancelled);
+    assert!(has_message(&fixture.host, 1, "Chorus fruit is disabled"));
+
+    // Expire the combat tag, then verify the post-use cooldown still applies.
+    fixture.now.store(200_000, Ordering::SeqCst);
+    let mut allowed_chorus = PlayerTeleportEvent {
+        player: player_id(1),
+        from: location.clone(),
+        to: dest.clone(),
+        cause: TeleportCause::ChorusFruit,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut allowed_chorus)?;
+    assert!(!allowed_chorus.cancelled);
+    let mut cooled_chorus = PlayerTeleportEvent {
+        player: player_id(1),
+        from: location.clone(),
+        to: dest.clone(),
+        cause: TeleportCause::ChorusFruit,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut cooled_chorus)?;
+    assert!(cooled_chorus.cancelled);
+    assert!(has_message(&fixture.host, 1, "Chorus fruit is on cooldown"));
+
+    let mut pearl = PlayerTeleportEvent {
+        player: player_id(1),
+        from: location.clone(),
+        to: dest.clone(),
+        cause: TeleportCause::EnderPearl,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut pearl)?;
+    assert!(!pearl.cancelled);
+    let mut cooled_pearl = PlayerTeleportEvent {
+        player: player_id(1),
+        from: location,
+        to: dest,
+        cause: TeleportCause::EnderPearl,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut cooled_pearl)?;
+    assert!(cooled_pearl.cancelled);
+    assert!(has_message(
+        &fixture.host,
+        1,
+        "Ender pearls are on cooldown"
+    ));
+
+    let mut flight = PlayerToggleFlightEvent {
+        player: player_id(1),
+        is_flying: true,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut flight)?;
+    assert!(!flight.cancelled);
+    let mut cooled_flight = PlayerToggleFlightEvent {
+        player: player_id(1),
+        is_flying: true,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut cooled_flight)?;
+    assert!(cooled_flight.cancelled);
+    assert!(has_message(
+        &fixture.host,
+        1,
+        "Elytra flight is on cooldown"
+    ));
+    Ok(())
+}
+
+#[test]
+fn newbie_protection_blocks_pvp_until_expired() -> SdkResult<()> {
+    let mut fixture = setup(CombatLogConfig::default(), &[(1, "Alice"), (2, "Bob")], &[])?;
+    let mut join = PlayerJoinEvent {
+        player: player_id(2),
+        join_message: None,
+    };
+    dispatch_event_observe(&mut fixture.host, &mut join)?;
+    assert!(fixture.service.is_newbie_protected(player_id(2)));
+    assert!(has_message(&fixture.host, 2, "Newbie protection active"));
+
+    let bob_entity = match fixture.entities.get(&2) {
+        Some(entity) => *entity,
+        None => panic!("missing bob"),
+    };
+    let alice_entity = match fixture.entities.get(&1) {
+        Some(entity) => *entity,
+        None => panic!("missing alice"),
+    };
+    let source = DamageSource::new(
+        NamespacedKey::minecraft("player_attack")?,
+        Some(alice_entity),
+        Some(alice_entity),
+        None,
+    )?;
+    let mut event = EntityDamageByEntityEvent {
+        entity_id: bob_entity,
+        damager_id: alice_entity,
+        world: world_id(),
+        pos: BlockPos::new(0, 64, 0),
+        damage: 4.0,
+        final_damage: 4.0,
+        cause: DamageCause::EntityAttack,
+        source,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut event)?;
+    assert!(event.cancelled);
+    assert!(!fixture.service.is_tagged(player_id(1)));
+    assert!(!fixture.service.is_tagged(player_id(2)));
+    assert!(has_message(&fixture.host, 2, "Newbie protection blocked"));
+
+    fixture.now.store(4_000_000, Ordering::SeqCst);
+    assert!(!fixture.service.is_newbie_protected(player_id(2)));
+    trigger_pvp_damage(&mut fixture, 1, 2)?;
+    assert!(fixture.service.is_tagged(player_id(2)));
+    Ok(())
+}
+
+#[test]
+fn safezone_and_combat_barrier_block_tagged_entry() -> SdkResult<()> {
+    let zone = |name: &str, min: i32, max: i32| ZoneConfig {
+        name: name.to_owned(),
+        world: "overworld".to_owned(),
+        min_x: min,
+        min_y: 0,
+        min_z: min,
+        max_x: max,
+        max_y: 128,
+        max_z: max,
+        kind: ZoneKind::Safezone,
+    };
+    let mut fixture = setup(
+        CombatLogConfig {
+            safezones: vec![zone("spawn", 100, 110)],
+            combat_barriers: vec![zone("arena_edge", 200, 210)],
+            ..CombatLogConfig::default()
+        },
+        &[(1, "Alice"), (2, "Bob")],
+        &[],
+    )?;
+    trigger_pvp_damage(&mut fixture, 1, 2)?;
+    let outside = Location::at(world_id(), 1.0, 64.0, 0.0);
+    let inside_safe = Location::at(world_id(), 105.0, 64.0, 105.0);
+    let mut move_into_safe = PlayerMoveEvent {
+        player: player_id(1),
+        from: outside.clone(),
+        to: inside_safe.clone(),
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut move_into_safe)?;
+    assert!(move_into_safe.cancelled);
+    assert!(has_message(
+        &fixture.host,
+        1,
+        "cannot enter safezone 'spawn'"
+    ));
+
+    let inside_barrier = Location::at(world_id(), 205.0, 64.0, 205.0);
+    let mut teleport_into_barrier = PlayerTeleportEvent {
+        player: player_id(2),
+        from: outside.clone(),
+        to: inside_barrier.clone(),
+        cause: TeleportCause::Plugin,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut teleport_into_barrier)?;
+    assert!(teleport_into_barrier.cancelled);
+
+    let mut leave_barrier = PlayerMoveEvent {
+        player: player_id(1),
+        from: inside_barrier,
+        to: outside.clone(),
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut leave_barrier)?;
+    assert!(leave_barrier.cancelled);
+
+    // After tag expiry the same move is allowed.
+    fixture.now.store(200_000, Ordering::SeqCst);
+    let mut allowed = PlayerMoveEvent {
+        player: player_id(1),
+        from: outside,
+        to: inside_safe,
+        cancelled: false,
+    };
+    dispatch_event(&mut fixture.host, &mut allowed)?;
+    assert!(!allowed.cancelled);
     Ok(())
 }

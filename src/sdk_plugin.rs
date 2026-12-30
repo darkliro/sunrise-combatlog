@@ -18,8 +18,8 @@ use sunrise_plugin_sdk::events::ActionSource;
 use sunrise_plugin_sdk::events::combat::{CriticalHitEvent, KnockbackEvent, SweepAttackEvent};
 use sunrise_plugin_sdk::events::entity::EntityDamageByEntityEvent;
 use sunrise_plugin_sdk::events::player::{
-    PlayerCommandPreprocessEvent, PlayerDeathEvent, PlayerQuitEvent, PlayerTeleportEvent,
-    PlayerToggleFlightEvent, TeleportCause,
+    PlayerCommandPreprocessEvent, PlayerDeathEvent, PlayerJoinEvent, PlayerMoveEvent,
+    PlayerQuitEvent, PlayerTeleportEvent, PlayerToggleFlightEvent, TeleportCause,
 };
 use sunrise_plugin_sdk::feedback::{BossBar, BossBarColor, BossBarStyle};
 use sunrise_plugin_sdk::identity::PlayerId;
@@ -29,7 +29,7 @@ use sunrise_plugin_sdk::prelude::{MessageSink, PluginContext, ServerContext};
 
 use crate::CombatLogPlugin;
 use crate::config::{CombatLogConfig, CombatLogPenalty, load_config, save_config};
-use crate::engine::{COMBATLOG_PREFIX, blocked_command, penalty_label, remaining_seconds};
+use crate::engine::{COMBATLOG_PREFIX, filtered_command, penalty_label, remaining_seconds};
 use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-combatlog";
@@ -40,7 +40,27 @@ const MAX_RECENT_ENTRIES: usize = 20;
 const HISTORY_FILE: &str = "combatlog-history.json";
 const HISTORY_VERSION: u32 = 1;
 const HISTORY_LIMIT: usize = 200;
+const NEWBIE_LIMIT: usize = 2_000;
+const ZONE_NOTICE_INTERVAL_MS: u64 = 1_000;
 const TICKS_PER_SECOND: u64 = 20;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CooldownKind {
+    EnderPearl,
+    Elytra,
+    ChorusFruit,
+}
+
+impl CooldownKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnderPearl => "ender_pearl",
+            Self::Elytra => "elytra",
+            Self::ChorusFruit => "chorus_fruit",
+        }
+    }
+}
 
 #[must_use]
 pub fn plugin_meta() -> PluginMeta {
@@ -126,6 +146,13 @@ impl From<&StoredOffense> for CombatLogOffense {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StoredNewbie {
+    player: u128,
+    name: String,
+    first_seen_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct StoredHistory {
     #[serde(default)]
@@ -142,6 +169,8 @@ struct StoredHistory {
     tags_total: u64,
     #[serde(default)]
     blocked_actions_total: u64,
+    #[serde(default)]
+    newbies: Vec<StoredNewbie>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,6 +185,11 @@ pub struct CombatLogStatus {
     pub recent_actions: Vec<String>,
 }
 
+struct NewbieRecord {
+    name: String,
+    first_seen_ms: u64,
+}
+
 struct ServiceState {
     config: CombatLogConfig,
     tags: HashMap<PlayerId, CombatTag>,
@@ -167,6 +201,9 @@ struct ServiceState {
     blocked_actions_total: u64,
     revision: u64,
     boss_bars: HashMap<PlayerId, BossBarHandle>,
+    cooldowns: HashMap<(PlayerId, CooldownKind), u64>,
+    newbies: HashMap<PlayerId, NewbieRecord>,
+    last_zone_notice_ms: HashMap<PlayerId, u64>,
 }
 
 /// Thread-safe combat-log service exported through `ServiceRegistry`.
@@ -198,6 +235,9 @@ impl CombatLogService {
                 blocked_actions_total: 0,
                 revision: 0,
                 boss_bars: HashMap::new(),
+                cooldowns: HashMap::new(),
+                newbies: HashMap::new(),
+                last_zone_notice_ms: HashMap::new(),
             }),
             clock,
             display_owner: Mutex::new(None),
@@ -293,6 +333,15 @@ impl CombatLogService {
             kills_total: state.kills_total,
             tags_total: state.tags_total,
             blocked_actions_total: state.blocked_actions_total,
+            newbies: state
+                .newbies
+                .iter()
+                .map(|(player, record)| StoredNewbie {
+                    player: player.as_u128(),
+                    name: record.name.clone(),
+                    first_seen_ms: record.first_seen_ms,
+                })
+                .collect(),
         };
         Some((dir, history))
     }
@@ -342,6 +391,21 @@ impl CombatLogService {
         state.kills_total = stored.kills_total;
         state.tags_total = stored.tags_total;
         state.blocked_actions_total = stored.blocked_actions_total;
+        state.newbies = stored
+            .newbies
+            .into_iter()
+            .rev()
+            .take(NEWBIE_LIMIT)
+            .map(|record| {
+                (
+                    PlayerId::new(record.player),
+                    NewbieRecord {
+                        name: record.name,
+                        first_seen_ms: record.first_seen_ms,
+                    },
+                )
+            })
+            .collect();
         state.revision = state.revision.saturating_add(1);
         Ok(true)
     }
@@ -510,7 +574,7 @@ impl CombatLogService {
         }
     }
 
-    /// Checks a command line against the configured blocked list while tagged.
+    /// Checks a command line against the configured blacklist or whitelist while tagged.
     pub fn check_blocked_command(&self, player: PlayerId, message: &str) -> Option<String> {
         let now = self.now();
         let mut state = self.lock_state();
@@ -519,7 +583,12 @@ impl CombatLogService {
         if tag.expires_at_ms <= now {
             return None;
         }
-        let command = blocked_command(&state.config.blocked_commands, message)?;
+        let command = filtered_command(
+            state.config.command_mode,
+            &state.config.blocked_commands,
+            &state.config.allowed_commands,
+            message,
+        )?;
         let seconds = remaining_seconds(tag.remaining_ms(now));
         state.blocked_actions_total = state.blocked_actions_total.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
@@ -547,6 +616,168 @@ impl CombatLogService {
         state.revision = state.revision.saturating_add(1);
         let line = format!("blocked {restriction} for {}", tag.player_name);
         Self::push_action(&mut state, line);
+    }
+
+    /// Records a blocked action even when the player is not combat-tagged.
+    pub fn note_blocked_action(&self, player: PlayerId, restriction: &str) {
+        let name = name_of_player_id(player);
+        let mut state = self.lock_state();
+        state.blocked_actions_total = state.blocked_actions_total.saturating_add(1);
+        state.revision = state.revision.saturating_add(1);
+        let line = format!("blocked {restriction} for {name}");
+        Self::push_action(&mut state, line);
+    }
+
+    /// Returns remaining cooldown milliseconds for `kind`, if currently cooling down.
+    #[must_use]
+    pub fn cooldown_remaining_ms(&self, player: PlayerId, kind: CooldownKind) -> Option<u64> {
+        let now = self.now();
+        let mut state = self.lock_state();
+        let expires = state.cooldowns.get(&(player, kind)).copied();
+        match expires {
+            Some(expires) if expires > now => Some(expires - now),
+            Some(_) => {
+                state.cooldowns.remove(&(player, kind));
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Starts the configured cooldown for `kind` on `player`.
+    pub fn start_cooldown(&self, player: PlayerId, kind: CooldownKind) {
+        let config = self.config();
+        let seconds = config.cooldown_seconds(kind);
+        if seconds == 0 {
+            return;
+        }
+        let now = self.now();
+        let mut state = self.lock_state();
+        state.cooldowns.insert(
+            (player, kind),
+            now.saturating_add(seconds.saturating_mul(1_000)),
+        );
+    }
+
+    /// Records a blocked zone transition and returns a throttled notice message.
+    pub fn note_zone_blocked(
+        &self,
+        player: PlayerId,
+        zone_name: &str,
+        kind: crate::config::ZoneKind,
+    ) -> Option<String> {
+        let now = self.now();
+        let mut state = self.lock_state();
+        Self::prune_expired(&mut state, now);
+        let tag = state
+            .tags
+            .get(&player)
+            .filter(|tag| tag.expires_at_ms > now)
+            .cloned()?;
+        state.blocked_actions_total = state.blocked_actions_total.saturating_add(1);
+        state.revision = state.revision.saturating_add(1);
+        let line = format!(
+            "blocked {} entry for {} ({zone_name})",
+            kind.as_str(),
+            tag.player_name
+        );
+        Self::push_action(&mut state, line);
+        let last = state.last_zone_notice_ms.get(&player).copied();
+        if last.is_some_and(|last| now.saturating_sub(last) < ZONE_NOTICE_INTERVAL_MS) {
+            return None;
+        }
+        state.last_zone_notice_ms.insert(player, now);
+        Some(format!(
+            "{COMBATLOG_PREFIX} You cannot enter {} '{zone_name}' while combat-tagged ({}s remaining).",
+            kind.as_str(),
+            remaining_seconds(tag.remaining_ms(now))
+        ))
+    }
+
+    /// Records a player's first join for newbie protection and returns whether they are protected.
+    pub fn register_join(&self, player: PlayerId, name: &str) -> bool {
+        let now = self.now();
+        let inserted = {
+            let mut state = self.lock_state();
+            if state.newbies.contains_key(&player) {
+                false
+            } else {
+                if state.newbies.len() >= NEWBIE_LIMIT
+                    && let Some(oldest) = state
+                        .newbies
+                        .iter()
+                        .min_by_key(|(_, record)| record.first_seen_ms)
+                        .map(|(id, _)| *id)
+                {
+                    state.newbies.remove(&oldest);
+                }
+                state.newbies.insert(
+                    player,
+                    NewbieRecord {
+                        name: name.to_owned(),
+                        first_seen_ms: now,
+                    },
+                );
+                state.revision = state.revision.saturating_add(1);
+                true
+            }
+        };
+        if inserted {
+            self.persist_history_async();
+        }
+        self.is_newbie_protected(player)
+    }
+
+    #[must_use]
+    pub fn is_newbie_protected(&self, player: PlayerId) -> bool {
+        let config = self.config();
+        if !config.newbie_protection_enabled {
+            return false;
+        }
+        let now = self.now();
+        let state = self.lock_state();
+        let Some(record) = state.newbies.get(&player) else {
+            return false;
+        };
+        let duration_ms = config.newbie_protection_seconds.saturating_mul(1_000);
+        now.saturating_sub(record.first_seen_ms) < duration_ms
+    }
+
+    #[must_use]
+    pub fn newbie_remaining_ms(&self, player: PlayerId) -> Option<u64> {
+        let config = self.config();
+        if !config.newbie_protection_enabled {
+            return None;
+        }
+        let now = self.now();
+        let state = self.lock_state();
+        let record = state.newbies.get(&player)?;
+        let duration_ms = config.newbie_protection_seconds.saturating_mul(1_000);
+        let elapsed = now.saturating_sub(record.first_seen_ms);
+        (elapsed < duration_ms).then_some(duration_ms - elapsed)
+    }
+
+    /// Drops transient per-player maps when a player quits.
+    pub fn forget_player(&self, player: PlayerId) {
+        let mut state = self.lock_state();
+        state.last_zone_notice_ms.remove(&player);
+        state.cooldowns.retain(|(id, _), _| *id != player);
+    }
+
+    /// Clears newbie protection for one player (admin/testing hook).
+    pub fn clear_newbie(&self, player: PlayerId) -> bool {
+        let removed = {
+            let mut state = self.lock_state();
+            let removed = state.newbies.remove(&player).is_some();
+            if removed {
+                state.revision = state.revision.saturating_add(1);
+            }
+            removed
+        };
+        if removed {
+            self.persist_history_async();
+        }
+        removed
     }
 
     /// Clears one player's tag, returning their display name and audit record.
@@ -697,6 +928,24 @@ impl CombatLogService {
                     config.disabled_worlds.join(",")
                 },
             ],
+            vec![
+                "command_mode".to_owned(),
+                config.command_mode.as_str().to_owned(),
+            ],
+            vec![
+                "allowed_commands".to_owned(),
+                config.allowed_commands.join(","),
+            ],
+            vec!["block_chorus".to_owned(), config.block_chorus.to_string()],
+            vec![
+                "newbie_protection_seconds".to_owned(),
+                config.newbie_protection_seconds.to_string(),
+            ],
+            vec!["safezones".to_owned(), config.safezones.len().to_string()],
+            vec![
+                "combat_barriers".to_owned(),
+                config.combat_barriers.len().to_string(),
+            ],
         ];
 
         PanelDescriptor::new(PLUGIN_NAME, Component::text("Sunrise CombatLog"))
@@ -754,6 +1003,10 @@ fn name_of(server: &dyn ServerContext, player: PlayerId) -> String {
         .find(|entry| entry.id == player)
         .map(|entry| entry.name)
         .unwrap_or_else(|| player.to_string())
+}
+
+fn name_of_player_id(player: PlayerId) -> String {
+    player.to_string()
 }
 
 fn send_action_bar(server: &mut dyn ServerContext, player: PlayerId, message: String) {
@@ -838,15 +1091,20 @@ fn refresh_display(
     player: PlayerId,
     remaining_ms: u64,
 ) {
-    render_boss_bar(service, server, player, remaining_ms);
-    send_action_bar(
-        server,
-        player,
-        format!(
-            "{COMBATLOG_PREFIX} Combat tagged: {}s remaining.",
-            remaining_seconds(remaining_ms)
-        ),
-    );
+    let config = service.config();
+    if config.show_bossbar {
+        render_boss_bar(service, server, player, remaining_ms);
+    }
+    if config.show_actionbar {
+        send_action_bar(
+            server,
+            player,
+            format!(
+                "{COMBATLOG_PREFIX} Combat tagged: {}s remaining.",
+                remaining_seconds(remaining_ms)
+            ),
+        );
+    }
 }
 
 fn clear_boss_bar(service: &CombatLogService, server: &mut dyn ServerContext, player: PlayerId) {
@@ -885,6 +1143,16 @@ fn world_disabled(
     player_world(server, player).is_some_and(|world| config.world_disabled(&world))
 }
 
+fn newbie_protected(
+    service: &CombatLogService,
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+) -> bool {
+    service.is_newbie_protected(player)
+        && !player_bypasses(server, player)
+        && !world_disabled(service, server, player)
+}
+
 fn tag_combatants(
     service: &CombatLogService,
     server: &mut dyn ServerContext,
@@ -898,6 +1166,8 @@ fn tag_combatants(
         || player_bypasses(server, victim)
         || world_disabled(service, server, attacker)
         || world_disabled(service, server, victim)
+        || newbie_protected(service, server, attacker)
+        || newbie_protected(service, server, victim)
     {
         return;
     }
@@ -1121,6 +1391,28 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
             let Some(victim) = server.player_by_entity(event.entity_id) else {
                 return;
             };
+            let attacker_protected = newbie_protected(&damage_service, server, attacker);
+            let victim_protected = newbie_protected(&damage_service, server, victim);
+            if attacker_protected || victim_protected {
+                let block_damage = damage_service.config().newbie_protection_block_damage;
+                if block_damage {
+                    event.set_cancelled(true);
+                    damage_service.note_blocked_action(attacker, "newbie_protection");
+                    send_message(
+                        server,
+                        attacker,
+                        format!("{COMBATLOG_PREFIX} This player is under newbie protection."),
+                    );
+                    send_message(
+                        server,
+                        victim,
+                        format!(
+                            "{COMBATLOG_PREFIX} Newbie protection blocked incoming PvP damage."
+                        ),
+                    );
+                }
+                return;
+            }
             tag_combatants(&damage_service, server, attacker, victim);
         },
     );
@@ -1204,33 +1496,127 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
         },
     );
 
-    let pearl_service = Arc::clone(&service);
+    let move_service = Arc::clone(&service);
+    ctx.subscribe_cancellable::<PlayerMoveEvent>(
+        EventPriority::High,
+        true,
+        move |event, server| {
+            if event.cancelled || !move_service.is_tagged(event.player) {
+                return;
+            }
+            if player_bypasses(server, event.player)
+                || world_disabled(&move_service, server, event.player)
+            {
+                return;
+            }
+            let config = move_service.config();
+            let Some(zone) = config.blocking_zone(&event.from, &event.to) else {
+                return;
+            };
+            event.set_cancelled(true);
+            if let Some(notice) =
+                move_service.note_zone_blocked(event.player, &zone.name, zone.kind)
+            {
+                send_message(server, event.player, notice);
+            }
+        },
+    );
+
+    let teleport_service = Arc::clone(&service);
     ctx.subscribe_cancellable::<PlayerTeleportEvent>(
         EventPriority::High,
         true,
         move |event, server| {
-            if event.cancelled || event.cause != TeleportCause::EnderPearl {
+            if event.cancelled {
                 return;
             }
-            if !pearl_service.config().block_ender_pearls
-                || player_bypasses(server, event.player)
-                || world_disabled(&pearl_service, server, event.player)
+            if player_bypasses(server, event.player)
+                || world_disabled(&teleport_service, server, event.player)
             {
                 return;
             }
-            let Some(remaining) = pearl_service.remaining_ms(event.player) else {
+            let config = teleport_service.config();
+            if teleport_service.is_tagged(event.player)
+                && let Some(zone) = config.blocking_zone(&event.from, &event.to)
+            {
+                event.set_cancelled(true);
+                if let Some(notice) =
+                    teleport_service.note_zone_blocked(event.player, &zone.name, zone.kind)
+                {
+                    send_message(server, event.player, notice);
+                }
                 return;
-            };
-            event.set_cancelled(true);
-            pearl_service.note_blocked(event.player, "ender_pearl");
-            send_message(
-                server,
-                event.player,
-                format!(
-                    "{COMBATLOG_PREFIX} Ender pearls are disabled while combat-tagged ({}s remaining).",
-                    remaining_seconds(remaining)
-                ),
-            );
+            }
+            match event.cause {
+                TeleportCause::EnderPearl => {
+                    if config.block_ender_pearls
+                        && let Some(remaining) = teleport_service.remaining_ms(event.player)
+                    {
+                        event.set_cancelled(true);
+                        teleport_service.note_blocked(event.player, "ender_pearl");
+                        send_message(
+                            server,
+                            event.player,
+                            format!(
+                                "{COMBATLOG_PREFIX} Ender pearls are disabled while combat-tagged ({}s remaining).",
+                                remaining_seconds(remaining)
+                            ),
+                        );
+                        return;
+                    }
+                    if let Some(remaining) = teleport_service
+                        .cooldown_remaining_ms(event.player, CooldownKind::EnderPearl)
+                    {
+                        event.set_cancelled(true);
+                        teleport_service.note_blocked_action(event.player, "ender_pearl_cooldown");
+                        send_message(
+                            server,
+                            event.player,
+                            format!(
+                                "{COMBATLOG_PREFIX} Ender pearls are on cooldown ({}s remaining).",
+                                remaining_seconds(remaining)
+                            ),
+                        );
+                        return;
+                    }
+                    teleport_service.start_cooldown(event.player, CooldownKind::EnderPearl);
+                }
+                TeleportCause::ChorusFruit => {
+                    if config.block_chorus
+                        && let Some(remaining) = teleport_service.remaining_ms(event.player)
+                    {
+                        event.set_cancelled(true);
+                        teleport_service.note_blocked(event.player, "chorus_fruit");
+                        send_message(
+                            server,
+                            event.player,
+                            format!(
+                                "{COMBATLOG_PREFIX} Chorus fruit is disabled while combat-tagged ({}s remaining).",
+                                remaining_seconds(remaining)
+                            ),
+                        );
+                        return;
+                    }
+                    if let Some(remaining) = teleport_service
+                        .cooldown_remaining_ms(event.player, CooldownKind::ChorusFruit)
+                    {
+                        event.set_cancelled(true);
+                        teleport_service
+                            .note_blocked_action(event.player, "chorus_fruit_cooldown");
+                        send_message(
+                            server,
+                            event.player,
+                            format!(
+                                "{COMBATLOG_PREFIX} Chorus fruit is on cooldown ({}s remaining).",
+                                remaining_seconds(remaining)
+                            ),
+                        );
+                        return;
+                    }
+                    teleport_service.start_cooldown(event.player, CooldownKind::ChorusFruit);
+                }
+                _ => {}
+            }
         },
     );
 
@@ -1242,28 +1628,64 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
             if event.cancelled || !event.is_flying {
                 return;
             }
-            if !elytra_service.config().block_elytra
-                || player_bypasses(server, event.player)
+            if player_bypasses(server, event.player)
                 || world_disabled(&elytra_service, server, event.player)
             {
                 return;
             }
-            let Some(remaining) = elytra_service.remaining_ms(event.player) else {
+            let config = elytra_service.config();
+            if config.block_elytra
+                && let Some(remaining) = elytra_service.remaining_ms(event.player)
+            {
+                event.set_cancelled(true);
+                let _ = server.with_player(event.player, &mut |view| view.set_flying(false));
+                elytra_service.note_blocked(event.player, "elytra");
+                send_message(
+                    server,
+                    event.player,
+                    format!(
+                        "{COMBATLOG_PREFIX} Elytra flight is disabled while combat-tagged ({}s remaining).",
+                        remaining_seconds(remaining)
+                    ),
+                );
                 return;
-            };
-            event.set_cancelled(true);
-            let _ = server.with_player(event.player, &mut |view| view.set_flying(false));
-            elytra_service.note_blocked(event.player, "elytra");
+            }
+            if let Some(remaining) =
+                elytra_service.cooldown_remaining_ms(event.player, CooldownKind::Elytra)
+            {
+                event.set_cancelled(true);
+                let _ = server.with_player(event.player, &mut |view| view.set_flying(false));
+                elytra_service.note_blocked_action(event.player, "elytra_cooldown");
+                send_message(
+                    server,
+                    event.player,
+                    format!(
+                        "{COMBATLOG_PREFIX} Elytra flight is on cooldown ({}s remaining).",
+                        remaining_seconds(remaining)
+                    ),
+                );
+                return;
+            }
+            elytra_service.start_cooldown(event.player, CooldownKind::Elytra);
+        },
+    );
+
+    let join_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
+        let name = name_of(server, event.player);
+        if join_service.register_join(event.player, &name)
+            && let Some(remaining) = join_service.newbie_remaining_ms(event.player)
+        {
             send_message(
                 server,
                 event.player,
                 format!(
-                    "{COMBATLOG_PREFIX} Elytra flight is disabled while combat-tagged ({}s remaining).",
+                    "{COMBATLOG_PREFIX} Newbie protection active for {}s.",
                     remaining_seconds(remaining)
                 ),
             );
-        },
-    );
+        }
+    });
 
     let death_service = Arc::clone(&service);
     ctx.subscribe_cancellable::<PlayerDeathEvent>(
@@ -1293,6 +1715,7 @@ fn subscribe_events(ctx: &mut PluginContext<'_>, service: Arc<CombatLogService>)
 
     let quit_service = Arc::clone(&service);
     ctx.subscribe::<PlayerQuitEvent>(EventPriority::High, move |event, server| {
+        quit_service.forget_player(event.player);
         // EventPriority::High runs the quit penalty before later disconnect handlers remove the
         // player, so inventory/health mutations still reach the live player view.
         if player_bypasses(server, event.player)
@@ -1328,19 +1751,27 @@ pub(crate) fn register_tick_task(
     service: Arc<CombatLogService>,
 ) -> SdkResult<()> {
     let owner = ctx.folia_owner();
+    let mut ticks = 0_u64;
     let task_id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
         &owner,
         TICKS_PER_SECOND,
         TICKS_PER_SECOND,
         Box::new(move |server, _handle| {
+            if ticks.is_multiple_of(TICKS_PER_SECOND) {
+                let _ = crate::placeholders::install_papi_expansion(server, Arc::clone(&service));
+            }
+            ticks = ticks.wrapping_add(1);
+            let show_actionbar = service.config().show_actionbar;
             let (expired, active) = service.tick();
             for tag in expired {
                 clear_boss_bar(&service, server, tag.player);
-                send_action_bar(
-                    server,
-                    tag.player,
-                    format!("{COMBATLOG_PREFIX} Your combat tag has expired."),
-                );
+                if show_actionbar {
+                    send_action_bar(
+                        server,
+                        tag.player,
+                        format!("{COMBATLOG_PREFIX} Your combat tag has expired."),
+                    );
+                }
             }
             for tag in active {
                 let Some(remaining) = service.remaining_ms(tag.player) else {
@@ -1370,6 +1801,8 @@ pub(crate) fn enable_plugin(
         .service()
         .set_display_owner(Some(ctx.display_owner()));
     ctx.register_service(Arc::clone(&plugin.service()))?;
+    let _ =
+        crate::placeholders::install_papi_expansion(ctx.server(), Arc::clone(&plugin.service()));
     subscribe_events(ctx, Arc::clone(&plugin.service()));
     register_commands(ctx, Arc::clone(&plugin.service()))?;
     register_tick_task(plugin, ctx, Arc::clone(&plugin.service()))?;
@@ -1385,6 +1818,7 @@ pub(crate) fn disable_plugin(
         let owner = ctx.folia_owner();
         let _ = ctx.server().global_scheduler_mut().cancel(&owner, task_id);
     }
+    let _ = crate::placeholders::unregister_papi_expansion(ctx.server());
     let service = plugin.service();
     let active = service.active_tags();
     for tag in active {
